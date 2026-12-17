@@ -1,1 +1,831 @@
-import argparse import json import os import re import subprocess import sys import tomllib from collections.abc import Callable, Sequence from dataclasses import dataclass from pathlib import Path from typing import Any, TextIO __version__ = "0.1.0" class ForgeError(Exception): pass class ArduinoCliNotFound(ForgeError): def __init__(self, executable: str) -> None: super().__init__( f"'{executable}' was not found on PATH. Install arduino-cli from " "https://arduino.github.io/arduino-cli/latest/installation/ " "or point to it with --arduino-cli PATH." ) self.executable = executable class CommandFailed(ForgeError): def __init__(self, command: list[str], returncode: int, output: str = "") -> None: message = f"Command failed with exit code {returncode}: {' '.join(command)}" detail = output.strip() if detail: message = f"{message}\n{detail}" super().__init__(message) self.command = command self.returncode = returncode self.output = output Runner = Callable[..., subprocess.CompletedProcess[str]] @dataclass(frozen=True) class Board: port: str protocol: str label: str boards: tuple[tuple[str, str], ...] def matches(self, fqbn: str) -> bool: return any( candidate == fqbn or candidate.startswith(f"{fqbn}:") for _, candidate in self.boards ) @dataclass(frozen=True) class Library: name: str version: str author: str sentence: str @dataclass(frozen=True) class Core: id: str installed_version: str latest_version: str @dataclass(frozen=True) class Result: command: tuple[str, ...] returncode: int stdout: str stderr: str def _as_dict(value: Any) -> dict[str, Any]: return value if isinstance(value, dict) else {} def parse_board_list(data: dict[str, Any]) -> list[Board]: entries = data.get("detected_ports") if entries is None: entries = [*(data.get("serial") or []), *(data.get("network") or [])] boards: list[Board] = [] for entry in entries or []: port = _as_dict(entry.get("port")) address = str(port.get("address") or "") if not address: continue matching = tuple( (str(item.get("name") or ""), str(item.get("fqbn") or "")) for item in (entry.get("matching_boards") or []) ) boards.append( Board( port=address, protocol=str(port.get("protocol") or ""), label=str(port.get("label") or ""), boards=matching, ) ) return boards def parse_library_list(data: dict[str, Any]) -> list[Library]: libraries: list[Library] = [] for entry in data.get("installed_libraries") or []: info = _as_dict(entry.get("library")) or entry release = _as_dict(entry.get("release")) libraries.append( Library( name=str(info.get("name") or ""), version=str(release.get("version") or info.get("version") or ""), author=str(info.get("author") or ""), sentence=str(info.get("sentence") or ""), ) ) return sorted(libraries, key=lambda library: library.name.lower()) def parse_library_search(data: dict[str, Any]) -> list[Library]: libraries: list[Library] = [] for entry in data.get("libraries") or []: latest = _as_dict(entry.get("latest")) libraries.append( Library( name=str(entry.get("name") or ""), version=str(latest.get("version") or entry.get("version") or ""), author=str(latest.get("author") or entry.get("author") or ""), sentence=str(latest.get("sentence") or entry.get("sentence") or ""), ) ) return sorted(libraries, key=lambda library: library.name.lower()) def parse_core_list(data: dict[str, Any]) -> list[Core]: cores: list[Core] = [] for entry in data.get("platforms") or []: cores.append( Core( id=str(entry.get("id") or entry.get("name") or ""), installed_version=str(entry.get("installed_version") or ""), latest_version=str(entry.get("latest_version") or ""), ) ) return sorted(cores, key=lambda core: core.id.lower()) class ArduinoCli: def __init__(self, executable: str = "arduino-cli", runner: Runner | None = None) -> None: self.executable = executable self._runner = runner or subprocess.run self._major: int | None = None def _execute(self, args: Sequence[str], capture: bool) -> Result: command = [self.executable, *args] try: completed = self._runner(command, capture_output=capture, text=True, check=False) except FileNotFoundError as exc: raise ArduinoCliNotFound(self.executable) from exc return Result( command=tuple(command), returncode=completed.returncode, stdout=completed.stdout or "", stderr=completed.stderr or "", ) def run(self, args: Sequence[str]) -> Result: result = self._execute(args, capture=True) if result.returncode != 0: raise CommandFailed( list(result.command), result.returncode, result.stderr or result.stdout ) return result def stream(self, args: Sequence[str]) -> Result: result = self._execute(args, capture=False) if result.returncode != 0: raise CommandFailed(list(result.command), result.returncode) return result def _major_version(self) -> int: if self._major is None: result = self._execute(["version"], capture=True) match = re.search(r"\d+", result.stdout) self._major = int(match.group()) if result.returncode == 0 and match else 0 return self._major def _json_flags(self) -> list[list[str]]: if self._major_version() >= 1: return [["--json"]] return [["--format", "json"], ["--json"]] def json(self, args: Sequence[str]) -> dict[str, Any]: last: Result | None = None for flags in self._json_flags(): last = self._execute([*args, *flags], capture=True) if last.returncode != 0: continue try: data = json.loads(last.stdout) except json.JSONDecodeError: return {} return _as_dict(data) assert last is not None raise CommandFailed(list(last.command), last.returncode, last.stderr or last.stdout) def version_string(self) -> str: return str(self.json(["version"]).get("VersionString") or "") def board_list(self) -> list[Board]: return parse_board_list(self.json(["board", "list"])) def core_list(self) -> list[Core]: return parse_core_list(self.json(["core", "list"])) def core_install(self, core: str) -> None: self.stream(["core", "install", core]) def lib_list(self) -> list[Library]: return parse_library_list(self.json(["lib", "list"])) def lib_search(self, query: str) -> list[Library]: try: data = self.json(["lib", "search", query, "--omit-releases-details"]) except CommandFailed: data = self.json(["lib", "search", query]) return parse_library_search(data) def lib_install(self, name: str) -> None: self.stream(["lib", "install", name]) def compile( self, sketch: Path, fqbn: str, *, build_dir: Path | None = None, clean: bool = False, warnings: str | None = None, verbose: bool = False, ) -> None: args = ["compile", "--fqbn", fqbn] if build_dir is not None: args += ["--build-path", str(build_dir)] if clean: args.append("--clean") if warnings: args += ["--warnings", warnings] if verbose: args.append("--verbose") args.append(str(sketch)) self.stream(args) def upload( self, sketch: Path, fqbn: str, port: str, *, build_dir: Path | None = None, verbose: bool = False, ) -> None: args = ["upload", "--fqbn", fqbn, "--port", port] if build_dir is not None: args += ["--build-path", str(build_dir)] if verbose: args.append("--verbose") args.append(str(sketch)) self.stream(args) def monitor(self, port: str, baudrate: int, fqbn: str | None = None) -> None: args = ["monitor", "--port", port] if fqbn: args += ["--fqbn", fqbn] if self._major_version() >= 1: args += ["--config", f"baudrate={baudrate}"] else: args += ["--baudrate", str(baudrate)] self.stream(args) CONFIG_NAME = "forge.toml" STRING_KEYS = ("sketch", "board", "port", "build_dir") KNOWN_KEYS = {*STRING_KEYS, "baudrate"} @dataclass(frozen=True) class Config: path: Path | None = None sketch: str | None = None board: str | None = None port: str | None = None baudrate: int = 115200 build_dir: str | None = None @property def root(self) -> Path | None: return self.path.parent if self.path is not None else None def load(directory: Path) -> Config: path = directory / CONFIG_NAME if not path.is_file(): return Config() try: with path.open("rb") as handle: data = tomllib.load(handle) except tomllib.TOMLDecodeError as exc: raise ForgeError(f"{path} is not valid TOML: {exc}") from exc sections = sorted(set(data) - {"project"}) if sections: raise ForgeError(f"{path}: unknown section(s): {', '.join(sections)}") project = data.get("project", {}) if not isinstance(project, dict): raise ForgeError(f"{path}: 'project' must be a table") unknown = sorted(set(project) - KNOWN_KEYS) if unknown: raise ForgeError(f"{path}: unknown key(s) in [project]: {', '.join(unknown)}") values: dict[str, object] = {} for key in STRING_KEYS: value = project.get(key) if value is None: continue if not isinstance(value, str): raise ForgeError(f"{path}: '{key}' must be a string") values[key] = value baudrate = project.get("baudrate", 115200) if not isinstance(baudrate, int) or isinstance(baudrate, bool) or baudrate <= 0: raise ForgeError(f"{path}: 'baudrate' must be a positive integer") values["baudrate"] = baudrate return Config(path=path, **values) def render(board: str, sketch: str) -> str: return ( "[project]\n" f'board = "{board}"\n' f'sketch = "{sketch}"\n' 'build_dir = ".forge/build"\n' "baudrate = 115200\n" ) NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$") BLINK_SKETCH = """\ void setup() { pinMode(LED_BUILTIN, OUTPUT); } void loop() { digitalWrite(LED_BUILTIN, HIGH); delay(500); digitalWrite(LED_BUILTIN, LOW); delay(500); } """ PROJECT_README = """\ # {name} An Arduino project created with Arduino Forge. - Board: `{board}` ## Build and upload ```bash forge run ``` ## Serial monitor ```bash forge monitor ``` """ def validate_name(name: str) -> str: if not NAME_PATTERN.match(name): raise ForgeError( "Project name must start with a letter and contain only letters, digits, '-' and '_'." ) return name def find_sketch(directory: Path) -> Path: sketches = sorted(directory.glob("*.ino")) if not sketches: raise ForgeError(f"No .ino sketch found in {directory}. Pass --sketch PATH.") named = directory / f"{directory.name}.ino" if named in sketches: return named if len(sketches) == 1: return sketches[0] names = ", ".join(path.name for path in sketches) raise ForgeError(f"Multiple sketches found in {directory} ({names}). Pass --sketch PATH.") def resolve_sketch(target: str | Path) -> Path: path = Path(target).expanduser() if path.is_dir(): path = find_sketch(path) if not path.is_file(): raise ForgeError(f"Sketch not found: {path}") if path.suffix.lower() != ".ino": raise ForgeError(f"Not an Arduino sketch (.ino): {path}") return path.resolve() def create_project(name: str, destination: Path, board: str) -> Path: validate_name(name) root = destination / name if root.exists(): raise ForgeError(f"{root} already exists.") sketch_dir = root / "src" / name sketch_dir.mkdir(parents=True) (sketch_dir / f"{name}.ino").write_text(BLINK_SKETCH, encoding="utf-8") (root / "forge.toml").write_text(render(board, f"src/{name}/{name}.ino"), encoding="utf-8") (root / ".gitignore").write_text(".forge/\n", encoding="utf-8") (root / "README.md").write_text(PROJECT_README.format(name=name, board=board), encoding="utf-8") return root BOARD_ALIASES: dict[str, str] = { "uno": "arduino:avr:uno", "nano": "arduino:avr:nano", "mega": "arduino:avr:mega", "leonardo": "arduino:avr:leonardo", "micro": "arduino:avr:micro", "uno-r4": "arduino:uno_r4:uno_r4_minima", "esp32": "esp32:esp32:esp32", "esp8266": "esp8266:esp8266:generic", "pico": "rp2040:rp2040:rpipico", } @dataclass class Context: cli: ArduinoCli out: TextIO err: TextIO cwd: Path config: Config color: bool = False def write(self, text: str = "", *, error: bool = False, bold: bool = False) -> None: stream = self.err if error else self.out if bold and self.color: text = f"\033[1m{text}\033[0m" print(text, file=stream) def resolve_board(value: str) -> str: board = value.strip() return BOARD_ALIASES.get(board.lower(), board) def _sketch(ctx: Context, args: argparse.Namespace) -> Path: if args.sketch: return resolve_sketch(args.sketch) if ctx.config.sketch: base = ctx.config.root or ctx.cwd return resolve_sketch(base / ctx.config.sketch) return find_sketch(ctx.cwd).resolve() def _board(ctx: Context, args: argparse.Namespace) -> str: raw = args.board or ctx.config.board if not raw: raise ForgeError( "No board selected. Pass -b/--board (for example -b uno) or set board in forge.toml." ) return resolve_board(raw) def _build_dir(ctx: Context, args: argparse.Namespace) -> Path | None: raw = getattr(args, "build_dir", None) or ctx.config.build_dir if not raw: return None path = Path(raw).expanduser() if not path.is_absolute(): path = (ctx.config.root or ctx.cwd) / path return path def _detect(ctx: Context, fqbn: str | None) -> Board: boards = [board for board in ctx.cli.board_list() if fqbn is None or board.matches(fqbn)] if not boards: target = f" for {fqbn}" if fqbn else "" raise ForgeError(f"No board{target} detected. Connect it or pass -p/--port.") if len(boards) > 1: ports = ", ".join(board.port for board in boards) raise ForgeError(f"Several ports found ({ports}). Pass -p/--port.") return boards[0] def _target(ctx: Context, args: argparse.Namespace) -> tuple[str, str]: raw_board = args.board or ctx.config.board port = args.port or ctx.config.port fqbn = resolve_board(raw_board) if raw_board else None if fqbn and port: return fqbn, port detected = _detect(ctx, fqbn) if fqbn is None: if len(detected.boards) != 1: raise ForgeError(f"{detected.port} matches several boards. Pass -b/--board.") fqbn = detected.boards[0][1] return fqbn, port or detected.port def _table(ctx: Context, rows: list[tuple[str, ...]]) -> None: widths = [max(len(row[index]) for row in rows) for index in range(len(rows[0]))] for index, row in enumerate(rows): line = " ".join(cell.ljust(widths[position]) for position, cell in enumerate(row)) ctx.write(line.rstrip(), bold=index == 0) def cmd_new(ctx: Context, args: argparse.Namespace) -> int: board = resolve_board(args.board) root = create_project(args.name, ctx.cwd, board) ctx.write(f"Created {root}", bold=True) ctx.write(f" cd {root.name}") ctx.write(" forge doctor") ctx.write(" forge run") return 0 def cmd_doctor(ctx: Context, args: argparse.Namespace) -> int: ctx.write("Arduino Forge doctor", bold=True) try: version = ctx.cli.version_string() except ForgeError as exc: ctx.write(f" x arduino-cli: {exc}", error=True) return 1 ctx.write(f" + arduino-cli {version}") healthy = True if ctx.config.path is not None: ctx.write(f" + config: {ctx.config.path}") else: ctx.write(" - config: no forge.toml here, using command-line defaults") try: sketch = _sketch(ctx, args) except ForgeError as exc: ctx.write(f" x sketch: {exc}") healthy = False else: ctx.write(f" + sketch: {sketch}") raw_board = args.board or ctx.config.board if raw_board: fqbn = resolve_board(raw_board) ctx.write(f" + board: {fqbn}") core_id = ":".join(fqbn.split(":")[:2]) if any(core.id == core_id for core in ctx.cli.core_list()): ctx.write(f" + core: {core_id} is installed") else: ctx.write(f" x core: {core_id} is missing (run: forge core install {core_id})") healthy = False else: ctx.write(" x board: not set (pass -b/--board or add board to forge.toml)") healthy = False boards = ctx.cli.board_list() if boards: for board in boards: names = ", ".join(name for name, _ in board.boards) or "unknown board" ctx.write(f" + port: {board.port} ({names})") else: ctx.write(" - port: no board detected") return 0 if healthy else 1 def cmd_boards(ctx: Context, args: argparse.Namespace) -> int: boards = ctx.cli.board_list() if not boards: ctx.write("No boards detected.") return 0 rows: list[tuple[str, ...]] = [("PORT", "PROTOCOL", "BOARD")] for board in boards: names = ", ".join(f"{name} ({fqbn})" if fqbn else name for name, fqbn in board.boards) rows.append((board.port, board.protocol or "-", names or "unknown")) _table(ctx, rows) return 0 def cmd_compile(ctx: Context, args: argparse.Namespace) -> int: sketch = _sketch(ctx, args) fqbn = _board(ctx, args) ctx.write(f"Building {sketch.name} for {fqbn}", bold=True) ctx.cli.compile( sketch, fqbn, build_dir=_build_dir(ctx, args), clean=args.clean, warnings=args.warnings, verbose=args.verbose, ) ctx.write("Build succeeded.") return 0 def cmd_upload(ctx: Context, args: argparse.Namespace) -> int: sketch = _sketch(ctx, args) fqbn, port = _target(ctx, args) ctx.write(f"Uploading {sketch.name} to {fqbn} on {port}", bold=True) try: ctx.cli.upload(sketch, fqbn, port, build_dir=_build_dir(ctx, args), verbose=args.verbose) except CommandFailed as exc: raise ForgeError(f"{exc}\nTip: 'forge run' compiles and uploads in one step.") from exc ctx.write("Upload succeeded.") return 0 def cmd_run(ctx: Context, args: argparse.Namespace) -> int: sketch = _sketch(ctx, args) fqbn, port = _target(ctx, args) build_dir = _build_dir(ctx, args) ctx.write(f"Building {sketch.name} for {fqbn}", bold=True) ctx.cli.compile(sketch, fqbn, build_dir=build_dir, clean=args.clean, verbose=args.verbose) ctx.write(f"Uploading to {port}", bold=True) ctx.cli.upload(sketch, fqbn, port, build_dir=build_dir, verbose=args.verbose) if args.monitor: return _monitor(ctx, port, fqbn, ctx.config.baudrate) ctx.write("Done.") return 0 def _monitor(ctx: Context, port: str, fqbn: str | None, baudrate: int) -> int: ctx.write(f"Monitoring {port} at {baudrate} baud. Press Ctrl+C to stop.", bold=True) try: ctx.cli.monitor(port, baudrate, fqbn) except KeyboardInterrupt: ctx.write("") return 0 def cmd_monitor(ctx: Context, args: argparse.Namespace) -> int: raw_board = args.board or ctx.config.board fqbn = resolve_board(raw_board) if raw_board else None port = args.port or ctx.config.port or _detect(ctx, fqbn).port return _monitor(ctx, port, fqbn, args.baudrate or ctx.config.baudrate) def cmd_lib(ctx: Context, args: argparse.Namespace) -> int: if args.lib_command == "search": libraries = ctx.cli.lib_search(" ".join(args.query)) if not libraries: ctx.write("No libraries found.") return 0 for library in libraries: version = f" {library.version}" if library.version else "" ctx.write(f"{library.name}{version}", bold=True) if library.sentence: ctx.write(f" {library.sentence}") return 0 if args.lib_command == "list": libraries = ctx.cli.lib_list() if not libraries: ctx.write("No libraries installed.") return 0 rows: list[tuple[str, ...]] = [("LIBRARY", "VERSION", "AUTHOR")] rows += [(lib.name, lib.version or "-", lib.author or "-") for lib in libraries] _table(ctx, rows) return 0 ctx.cli.lib_install(args.name) return 0 def cmd_core(ctx: Context, args: argparse.Namespace) -> int: if args.core_command == "list": cores = ctx.cli.core_list() if not cores: ctx.write("No cores installed. Try: forge core install arduino:avr") return 0 rows: list[tuple[str, ...]] = [("CORE", "INSTALLED", "LATEST")] rows += [ (core.id, core.installed_version or "-", core.latest_version or "-") for core in cores ] _table(ctx, rows) return 0 ctx.cli.core_install(args.name) return 0 def cmd_config(ctx: Context, args: argparse.Namespace) -> int: config = ctx.config ctx.write(f"config file {config.path or '(none)'}") ctx.write(f"sketch {config.sketch or '(auto-detect)'}") ctx.write(f"board {config.board or '(not set)'}") ctx.write(f"port {config.port or '(auto-detect)'}") ctx.write(f"baudrate {config.baudrate}") ctx.write(f"build_dir {config.build_dir or '(system temporary folder)'}") return 0 def _target_options() -> argparse.ArgumentParser: parser = argparse.ArgumentParser(add_help=False) parser.add_argument("-s", "--sketch", help="path to the sketch file or its folder") parser.add_argument( "-b", "--board", help="board FQBN or alias, for example arduino:avr:uno or uno" ) parser.add_argument("-p", "--port", help="port address, for example /dev/ttyACM0 or COM3") return parser def _build_options() -> argparse.ArgumentParser: parser = argparse.ArgumentParser(add_help=False) parser.add_argument("--build-dir", help="folder for compiled files") parser.add_argument("-v", "--verbose", action="store_true", help="show the full tool output") return parser def build_parser() -> argparse.ArgumentParser: parser = argparse.ArgumentParser( prog="forge", description="Scaffold, build, upload and monitor Arduino sketches.", ) parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}") parser.add_argument( "--arduino-cli", default=os.environ.get("ARDUINO_CLI", "arduino-cli"), help="path to the arduino-cli executable", ) commands = parser.add_subparsers(dest="command", metavar="COMMAND") target = _target_options() build = _build_options() new = commands.add_parser("new", help="create a new project") new.add_argument("name", help="project name") new.add_argument("-b", "--board", default="uno", help="board FQBN or alias (default: uno)") new.set_defaults(func=cmd_new) doctor = commands.add_parser("doctor", parents=[target], help="check the setup") doctor.set_defaults(func=cmd_doctor) boards = commands.add_parser("boards", help="list connected boards") boards.set_defaults(func=cmd_boards) compile_parser = commands.add_parser( "build", parents=[target, build], aliases=["compile"], help="compile the sketch" ) compile_parser.add_argument("--clean", action="store_true", help="ignore cached build files") compile_parser.add_argument("--warnings", choices=["none", "default", "more", "all"]) compile_parser.set_defaults(func=cmd_compile) upload = commands.add_parser( "upload", parents=[target, build], help="upload the last build to the board" ) upload.set_defaults(func=cmd_upload) run = commands.add_parser( "run", parents=[target, build], help="build, upload and optionally monitor" ) run.add_argument("--clean", action="store_true", help="ignore cached build files") run.add_argument( "-m", "--monitor", action="store_true", help="open the serial monitor after upload" ) run.set_defaults(func=cmd_run) monitor = commands.add_parser("monitor", parents=[target], help="open the serial monitor") monitor.add_argument("--baudrate", type=int, help="serial speed (default: 115200)") monitor.set_defaults(func=cmd_monitor) lib = commands.add_parser("lib", help="search, list and install libraries") lib_commands = lib.add_subparsers(dest="lib_command", metavar="ACTION", required=True) lib_search = lib_commands.add_parser("search", help="search the library index") lib_search.add_argument("query", nargs="+") lib_commands.add_parser("list", help="list installed libraries") lib_install = lib_commands.add_parser("install", help="install a library") lib_install.add_argument("name", help="library name, optionally with @version") lib.set_defaults(func=cmd_lib) core = commands.add_parser("core", help="list and install board cores") core_commands = core.add_subparsers(dest="core_command", metavar="ACTION", required=True) core_commands.add_parser("list", help="list installed cores") core_install = core_commands.add_parser("install", help="install a core") core_install.add_argument("name", help="core id, for example arduino:avr") core.set_defaults(func=cmd_core) config = commands.add_parser("config", help="show the effective configuration") config.set_defaults(func=cmd_config) return parser def _supports_color(stream: TextIO) -> bool: return hasattr(stream, "isatty") and stream.isatty() and "NO_COLOR" not in os.environ def main( argv: Sequence[str] | None = None, *, cli: ArduinoCli | None = None, out: TextIO | None = None, err: TextIO | None = None, cwd: Path | None = None, ) -> int: parser = build_parser() args = parser.parse_args(list(argv) if argv is not None else None) out = out or sys.stdout err = err or sys.stderr if not getattr(args, "command", None): parser.print_help(out) return 2 working_dir = cwd or Path.cwd() try: context = Context( cli=cli or ArduinoCli(args.arduino_cli), out=out, err=err, cwd=working_dir, config=load(working_dir), color=_supports_color(out), ) return args.func(context, args) except ForgeError as exc: print(f"error: {exc}", file=err) return 1 except KeyboardInterrupt: print("Interrupted.", file=err) return 130 if __name__ == "__main__": sys.exit(main())
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Arduino Forge in the browser: create Arduino projects, watch the serial monitor and generate build commands.">
+<title>Arduino Forge</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1117;
+    --panel: #161a22;
+    --line: #262b36;
+    --text: #e6e8ee;
+    --muted: #8b93a7;
+    --accent: #7ee787;
+    --danger: #ff7b72;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.5;
+  }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    padding: 0.85rem 1.5rem 0;
+  }
+  h1 { margin: 0 0 0.75rem; font-size: 1.1rem; font-weight: 600; }
+  h1 span { color: var(--muted); font-weight: 400; }
+  h2 { margin: 0 0 0.5rem; font-size: 1rem; }
+  nav { display: flex; gap: 0.25rem; flex-wrap: wrap; }
+  main { max-width: 60rem; margin: 0 auto; padding: 1.5rem; }
+  .row { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: flex-end; margin-bottom: 1rem; }
+  label { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.85rem; color: var(--muted); }
+  label.inline { flex-direction: row; align-items: center; gap: 0.4rem; }
+  label.grow { flex: 1; min-width: 12rem; }
+  label.grow input { width: 100%; }
+  input, select, button {
+    font: inherit;
+    font-size: 0.9rem;
+    color: var(--text);
+    background: var(--bg);
+    border: 1px solid #3a4150;
+    border-radius: 6px;
+    padding: 0.45rem 0.6rem;
+  }
+  input:not([type="checkbox"]), select { min-width: 9rem; }
+  input[type="checkbox"] { accent-color: var(--accent); }
+  input:focus-visible, select:focus-visible, button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  button { cursor: pointer; background: var(--accent); border-color: var(--accent); color: var(--bg); }
+  button:hover { background: #a2f2a9; }
+  button.secondary { background: transparent; color: var(--text); border-color: #3a4150; }
+  button.secondary:hover { background: #1f2530; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  nav button {
+    background: none;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    color: var(--muted);
+    padding: 0.5rem 0.75rem;
+  }
+  nav button:hover { background: #1f2530; }
+  nav button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
+  .card-head { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; margin-bottom: 0.5rem; }
+  .path { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.85rem; }
+  pre {
+    margin: 0;
+    padding: 0.75rem;
+    background: #0b0d12;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    overflow: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.82rem;
+    line-height: 1.5;
+    white-space: pre;
+  }
+  pre.wrap { white-space: pre-wrap; word-break: break-word; }
+  #log { height: 22rem; }
+  .note { color: var(--muted); font-size: 0.9rem; margin: 0 0 1rem; }
+  .error { color: var(--danger); }
+  .ok { color: var(--accent); }
+  ul.checks { list-style: none; padding: 0; margin: 0; }
+  ul.checks li { padding: 0.35rem 0; border-bottom: 1px solid var(--line); }
+  ul.checks li:last-child { border-bottom: 0; }
+  ul.plain { margin: 0 0 1rem; padding-left: 1.2rem; }
+  footer { color: var(--muted); font-size: 0.8rem; text-align: center; padding: 1rem 1.5rem 2rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Arduino Forge <span>browser edition</span></h1>
+  <nav role="tablist">
+    <button type="button" role="tab" aria-selected="true" data-tab="project">New project</button>
+    <button type="button" role="tab" aria-selected="false" data-tab="monitor">Serial monitor</button>
+    <button type="button" role="tab" aria-selected="false" data-tab="commands">Build commands</button>
+    <button type="button" role="tab" aria-selected="false" data-tab="status">Status</button>
+  </nav>
+</header>
+<main>
+  <section id="project" role="tabpanel">
+    <p class="note">Create a starter project: a blink sketch, forge.toml, a README and a .gitignore, the same files the desktop tool makes.</p>
+    <div class="row">
+      <label>Project name
+        <input id="project-name" value="blink" autocomplete="off" spellcheck="false">
+      </label>
+      <label>Board
+        <select class="board-select" id="project-board"></select>
+      </label>
+      <label class="custom-board" hidden>Board FQBN
+        <input class="custom-fqbn" id="project-fqbn" placeholder="arduino:avr:uno" autocomplete="off" spellcheck="false">
+      </label>
+      <button type="button" id="project-show" class="secondary">Show files</button>
+      <button type="button" id="project-download">Download .zip</button>
+    </div>
+    <p id="project-message" class="error" role="status"></p>
+    <div id="project-files"></div>
+  </section>
+
+  <section id="monitor" role="tabpanel" hidden>
+    <p class="note">Watch a board and talk to it over USB. This needs Chrome or Edge on a computer; other browsers cannot open serial ports.</p>
+    <div class="row">
+      <button type="button" id="monitor-connect">Connect</button>
+      <button type="button" id="monitor-disconnect" class="secondary" disabled>Disconnect</button>
+      <button type="button" id="monitor-reset" class="secondary" disabled>Reset board</button>
+      <button type="button" id="monitor-clear" class="secondary">Clear</button>
+      <button type="button" id="monitor-save" class="secondary">Save log</button>
+      <label>Baud rate
+        <select id="monitor-baud">
+          <option>300</option>
+          <option>1200</option>
+          <option>2400</option>
+          <option>4800</option>
+          <option>9600</option>
+          <option>19200</option>
+          <option>38400</option>
+          <option>57600</option>
+          <option>74880</option>
+          <option selected>115200</option>
+          <option>230400</option>
+          <option>250000</option>
+        </select>
+      </label>
+      <label class="inline"><input type="checkbox" id="monitor-timestamps"> Timestamps</label>
+      <label class="inline"><input type="checkbox" id="monitor-autoscroll" checked> Auto-scroll</label>
+    </div>
+    <pre id="log"><span id="partial"></span></pre>
+    <div class="row" style="margin-top: 1rem;">
+      <label class="grow">Send
+        <input id="monitor-input" placeholder="Text to send" autocomplete="off">
+      </label>
+      <label>Line ending
+        <select id="monitor-ending">
+          <option value="lf">New line</option>
+          <option value="cr">Carriage return</option>
+          <option value="crlf">Both</option>
+          <option value="none">None</option>
+        </select>
+      </label>
+      <button type="button" id="monitor-send" disabled>Send</button>
+    </div>
+    <p id="monitor-status" class="note" role="status"></p>
+  </section>
+
+  <section id="commands" role="tabpanel" hidden>
+    <p class="note">A web page cannot compile a sketch or upload it to a board. Run these commands on your computer, where arduino-cli is installed.</p>
+    <div class="row">
+      <label>Board
+        <select class="board-select" id="command-board"></select>
+      </label>
+      <label class="custom-board" hidden>Board FQBN
+        <input class="custom-fqbn" id="command-fqbn" placeholder="arduino:avr:uno" autocomplete="off" spellcheck="false">
+      </label>
+      <label>Sketch
+        <input id="command-sketch" value="src/blink/blink.ino" autocomplete="off" spellcheck="false">
+      </label>
+      <label>Port
+        <input id="command-port" placeholder="/dev/ttyACM0 or COM3" autocomplete="off" spellcheck="false">
+      </label>
+      <label>Build folder
+        <input id="command-build" value=".forge/build" autocomplete="off" spellcheck="false">
+      </label>
+      <label>Baud rate
+        <input id="command-baud" type="number" value="115200" min="300">
+      </label>
+    </div>
+    <div id="command-list"></div>
+  </section>
+
+  <section id="status" role="tabpanel" hidden>
+    <p class="note">What this page can do on the device you are using right now.</p>
+    <div class="card">
+      <ul class="checks" id="status-checks"></ul>
+    </div>
+    <div class="card">
+      <h2>What works here</h2>
+      <ul class="plain">
+        <li>Creating a project and downloading it as a .zip</li>
+        <li>Reading a board's serial output and sending text to it, in Chrome or Edge on a computer</li>
+        <li>Generating the exact arduino-cli commands for building and uploading</li>
+      </ul>
+      <h2>What needs your computer</h2>
+      <ul class="plain">
+        <li>Compiling a sketch and uploading it to a board: run the commands from the Build commands tab</li>
+      </ul>
+    </div>
+    <button type="button" id="status-refresh" class="secondary">Check again</button>
+  </section>
+</main>
+<footer>Arduino is a trademark of Arduino LLC. This page is an independent community tool.</footer>
+
+<script>
+const BOARDS = {
+  uno: "arduino:avr:uno",
+  nano: "arduino:avr:nano",
+  mega: "arduino:avr:mega",
+  leonardo: "arduino:avr:leonardo",
+  micro: "arduino:avr:micro",
+  "uno-r4": "arduino:uno_r4:uno_r4_minima",
+  esp32: "esp32:esp32:esp32",
+  esp8266: "esp8266:esp8266:generic",
+  pico: "rp2040:rp2040:rpipico",
+};
+
+const VENDORS = {
+  0x2341: "Arduino",
+  0x2a03: "Arduino",
+  0x1a86: "QinHeng",
+  0x10c4: "Silicon Labs",
+  0x0403: "FTDI",
+  0x303a: "Espressif",
+  0x2e8a: "Raspberry Pi",
+  0x067b: "Prolific",
+  0x16c0: "Teensy",
+  0x04d8: "Microchip",
+};
+
+const NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]*$/;
+const MAX_LOG_CHARS = 200000;
+
+const BLINK_SKETCH = `void setup() {
+  pinMode(LED_BUILTIN, OUTPUT);
+}
+
+void loop() {
+  digitalWrite(LED_BUILTIN, HIGH);
+  delay(500);
+  digitalWrite(LED_BUILTIN, LOW);
+  delay(500);
+}
+`;
+
+function projectReadme(name, board) {
+  return `# ${name}
+
+An Arduino project created with Arduino Forge.
+
+- Board: \`${board}\`
+
+## Build and upload
+
+\`\`\`bash
+forge run
+\`\`\`
+
+## Serial monitor
+
+\`\`\`bash
+forge monitor
+\`\`\`
+`;
+}
+
+function resolveBoard(value) {
+  const board = value.trim();
+  return BOARDS[board.toLowerCase()] || board;
+}
+
+function projectFiles(name, boardInput) {
+  const board = resolveBoard(boardInput);
+  return [
+    { path: `src/${name}/${name}.ino`, text: BLINK_SKETCH },
+    {
+      path: "forge.toml",
+      text: `[project]\nboard = "${board}"\nsketch = "src/${name}/${name}.ino"\nbuild_dir = ".forge/build"\nbaudrate = 115200\n`,
+    },
+    { path: "README.md", text: projectReadme(name, board) },
+    { path: ".gitignore", text: ".forge/\n" },
+  ];
+}
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) crc = (crc >>> 8) ^ CRC_TABLE[(crc ^ bytes[i]) & 0xff];
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildZip(files) {
+  const encoder = new TextEncoder();
+  const entries = files.map((file) => {
+    const name = encoder.encode(file.name);
+    const data = encoder.encode(file.text);
+    return { name, data, crc: crc32(data), offset: 0 };
+  });
+  let size = 22;
+  for (const entry of entries) size += 76 + entry.name.length * 2 + entry.data.length;
+  const out = new Uint8Array(size);
+  const view = new DataView(out.buffer);
+  let p = 0;
+  for (const entry of entries) {
+    entry.offset = p;
+    view.setUint32(p, 0x04034b50, true);
+    view.setUint16(p + 4, 20, true);
+    view.setUint16(p + 6, 0x0800, true);
+    view.setUint16(p + 8, 0, true);
+    view.setUint16(p + 10, 0, true);
+    view.setUint16(p + 12, 0x21, true);
+    view.setUint32(p + 14, entry.crc, true);
+    view.setUint32(p + 18, entry.data.length, true);
+    view.setUint32(p + 22, entry.data.length, true);
+    view.setUint16(p + 26, entry.name.length, true);
+    view.setUint16(p + 28, 0, true);
+    out.set(entry.name, p + 30);
+    out.set(entry.data, p + 30 + entry.name.length);
+    p += 30 + entry.name.length + entry.data.length;
+  }
+  const centralStart = p;
+  for (const entry of entries) {
+    view.setUint32(p, 0x02014b50, true);
+    view.setUint16(p + 4, 20, true);
+    view.setUint16(p + 6, 20, true);
+    view.setUint16(p + 8, 0x0800, true);
+    view.setUint16(p + 10, 0, true);
+    view.setUint16(p + 12, 0, true);
+    view.setUint16(p + 14, 0x21, true);
+    view.setUint32(p + 16, entry.crc, true);
+    view.setUint32(p + 20, entry.data.length, true);
+    view.setUint32(p + 24, entry.data.length, true);
+    view.setUint16(p + 28, entry.name.length, true);
+    view.setUint16(p + 30, 0, true);
+    view.setUint16(p + 32, 0, true);
+    view.setUint16(p + 34, 0, true);
+    view.setUint16(p + 36, 0, true);
+    view.setUint32(p + 38, 0, true);
+    view.setUint32(p + 42, entry.offset, true);
+    out.set(entry.name, p + 46);
+    p += 46 + entry.name.length;
+  }
+  view.setUint32(p, 0x06054b50, true);
+  view.setUint16(p + 4, 0, true);
+  view.setUint16(p + 6, 0, true);
+  view.setUint16(p + 8, entries.length, true);
+  view.setUint16(p + 10, entries.length, true);
+  view.setUint32(p + 12, p - centralStart, true);
+  view.setUint32(p + 16, centralStart, true);
+  view.setUint16(p + 20, 0, true);
+  return out;
+}
+
+function quoteArg(value) {
+  return /[\s"\\]/.test(value) ? `"${value.replace(/(["\\])/g, "\\$1")}"` : value;
+}
+
+function buildCommands({ board, sketch, port, buildDir, baud }) {
+  const fqbn = resolveBoard(board);
+  const compile = ["arduino-cli", "compile", "--fqbn", fqbn];
+  const upload = ["arduino-cli", "upload", "--fqbn", fqbn];
+  if (port) upload.push("--port", quoteArg(port));
+  if (buildDir) {
+    compile.push("--build-path", quoteArg(buildDir));
+    upload.push("--build-path", quoteArg(buildDir));
+  }
+  compile.push(quoteArg(sketch));
+  upload.push(quoteArg(sketch));
+  const monitor = [
+    "arduino-cli",
+    "monitor",
+    "--port",
+    quoteArg(port || "<port>"),
+    "--config",
+    `baudrate=${baud}`,
+  ];
+  return [
+    { title: "Compile", text: compile.join(" ") },
+    { title: "Upload", text: upload.join(" ") },
+    { title: "Serial monitor", text: monitor.join(" ") },
+  ];
+}
+
+const $ = (id) => document.getElementById(id);
+
+function downloadBytes(bytes, filename, type) {
+  const blob = new Blob([bytes], { type });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function fallbackCopy(text) {
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  area.select();
+  let copied = false;
+  try {
+    copied = document.execCommand("copy");
+  } catch (error) {
+    copied = false;
+  }
+  area.remove();
+  return copied;
+}
+
+async function copyText(text, button) {
+  const original = button.textContent;
+  let copied = false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch (error) {
+      copied = false;
+    }
+  }
+  if (!copied) copied = fallbackCopy(text);
+  button.textContent = copied ? "Copied" : "Press Ctrl+C";
+  setTimeout(() => { button.textContent = original; }, 1500);
+}
+
+function fileCard(title, text, wrap = false) {
+  const card = document.createElement("div");
+  card.className = "card";
+  const head = document.createElement("div");
+  head.className = "card-head";
+  const path = document.createElement("span");
+  path.className = "path";
+  path.textContent = title;
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "secondary";
+  copy.textContent = "Copy";
+  copy.addEventListener("click", () => copyText(text, copy));
+  head.append(path, copy);
+  const pre = document.createElement("pre");
+  if (wrap) pre.className = "wrap";
+  pre.textContent = text;
+  card.append(head, pre);
+  return card;
+}
+
+function fillBoardSelects() {
+  for (const select of document.querySelectorAll(".board-select")) {
+    for (const alias of Object.keys(BOARDS)) {
+      const option = document.createElement("option");
+      option.value = alias;
+      option.textContent = `${alias} (${BOARDS[alias]})`;
+      select.appendChild(option);
+    }
+    const custom = document.createElement("option");
+    custom.value = "custom";
+    custom.textContent = "Other (type an FQBN)";
+    select.appendChild(custom);
+    select.addEventListener("change", () => {
+      select.closest(".row").querySelector(".custom-board").hidden = select.value !== "custom";
+    });
+  }
+}
+
+function readBoard(id) {
+  const select = $(id);
+  if (select.value !== "custom") return select.value;
+  return $(id.replace("-board", "-fqbn")).value.trim();
+}
+
+let currentProject = null;
+
+function showProject() {
+  const name = $("project-name").value.trim();
+  const message = $("project-message");
+  const container = $("project-files");
+  const fail = (text) => {
+    message.textContent = text;
+    container.replaceChildren();
+    currentProject = null;
+  };
+  if (!NAME_PATTERN.test(name)) {
+    fail("Project name must start with a letter and contain only letters, digits, '-' and '_'.");
+    return;
+  }
+  const board = readBoard("project-board");
+  if (!board) {
+    fail("Type a board FQBN.");
+    return;
+  }
+  message.textContent = "";
+  const files = projectFiles(name, board);
+  currentProject = { name, files };
+  container.replaceChildren();
+  for (const file of files) container.appendChild(fileCard(file.path, file.text));
+}
+
+function downloadProject() {
+  if (!currentProject) showProject();
+  if (!currentProject) return;
+  const entries = currentProject.files.map((file) => ({
+    name: `${currentProject.name}/${file.path}`,
+    text: file.text,
+  }));
+  downloadBytes(buildZip(entries), `${currentProject.name}.zip`, "application/zip");
+}
+
+function showCommands() {
+  const board = readBoard("command-board");
+  const list = $("command-list");
+  list.replaceChildren();
+  if (!board) return;
+  const commands = buildCommands({
+    board,
+    sketch: $("command-sketch").value.trim() || ".",
+    port: $("command-port").value.trim(),
+    buildDir: $("command-build").value.trim(),
+    baud: Number($("command-baud").value) || 115200,
+  });
+  for (const command of commands) list.appendChild(fileCard(command.title, command.text, true));
+}
+
+function addCheck(ok, label, detail) {
+  const item = document.createElement("li");
+  const mark = document.createElement("span");
+  mark.className = ok ? "ok" : "error";
+  mark.textContent = ok ? "+ " : "x ";
+  item.append(mark, `${label}: ${detail}`);
+  $("status-checks").appendChild(item);
+}
+
+async function showStatus() {
+  const checks = $("status-checks");
+  checks.replaceChildren();
+  const serial = "serial" in navigator;
+  addCheck(serial, "Web Serial in this browser", serial ? "yes" : "no, use Chrome or Edge on a computer");
+  const secure = window.isSecureContext;
+  addCheck(secure, "Secure connection (HTTPS)", secure ? "yes" : "no, serial ports need HTTPS");
+  let ports = 0;
+  if (serial) {
+    try {
+      ports = (await navigator.serial.getPorts()).length;
+    } catch (error) {
+      ports = 0;
+    }
+  }
+  addCheck(ports > 0, "Serial ports already allowed", String(ports));
+  addCheck(true, "Project generator", "ready");
+  addCheck(true, "Build command generator", "ready");
+}
+
+function setupTabs() {
+  const tabs = [...document.querySelectorAll('nav [role="tab"]')];
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => {
+      for (const other of tabs) {
+        const selected = other === tab;
+        other.setAttribute("aria-selected", String(selected));
+        $(other.dataset.tab).hidden = !selected;
+      }
+      if (tab.dataset.tab === "status") showStatus();
+    });
+  }
+}
+
+const state = { port: null, reader: null, readTask: null, keepReading: false };
+let partial = "";
+let logChars = 0;
+
+function setStatus(text, isError = false) {
+  const status = $("monitor-status");
+  status.textContent = text;
+  status.className = isError ? "note error" : "note";
+}
+
+function setConnected(connected) {
+  $("monitor-connect").disabled = connected;
+  $("monitor-disconnect").disabled = !connected;
+  $("monitor-reset").disabled = !connected;
+  $("monitor-send").disabled = !connected;
+  $("monitor-baud").disabled = connected;
+}
+
+function timestamp() {
+  const now = new Date();
+  const pad = (value, size = 2) => String(value).padStart(size, "0");
+  return `[${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}.${pad(now.getMilliseconds(), 3)}]`;
+}
+
+function appendLog(text) {
+  const log = $("log");
+  log.insertBefore(document.createTextNode(text), $("partial"));
+  logChars += text.length;
+  while (logChars > MAX_LOG_CHARS && log.firstChild && log.firstChild !== $("partial")) {
+    logChars -= log.firstChild.textContent.length;
+    log.removeChild(log.firstChild);
+  }
+  if ($("monitor-autoscroll").checked) log.scrollTop = log.scrollHeight;
+}
+
+function receive(chunk) {
+  if (!$("monitor-timestamps").checked) {
+    appendLog(chunk);
+    return;
+  }
+  partial += chunk;
+  const lines = partial.split("\n");
+  partial = lines.pop();
+  for (const line of lines) appendLog(`${timestamp()} ${line}\n`);
+  $("partial").textContent = partial;
+  if ($("monitor-autoscroll").checked) $("log").scrollTop = $("log").scrollHeight;
+}
+
+function clearLog() {
+  const log = $("log");
+  while (log.firstChild && log.firstChild !== $("partial")) log.removeChild(log.firstChild);
+  logChars = 0;
+  partial = "";
+  $("partial").textContent = "";
+}
+
+function saveLog() {
+  downloadBytes(new TextEncoder().encode($("log").textContent), "serial-log.txt", "text/plain");
+}
+
+function describeUsb(info) {
+  if (!info || info.usbVendorId === undefined) return "";
+  const hex = (value) => `0x${value.toString(16).padStart(4, "0")}`;
+  const vendor = VENDORS[info.usbVendorId];
+  const product = info.usbProductId === undefined ? "" : `:${hex(info.usbProductId)}`;
+  return ` on USB ${hex(info.usbVendorId)}${product}${vendor ? ` (${vendor})` : ""}`;
+}
+
+async function readLoop(port) {
+  const decoder = new TextDecoder();
+  while (state.keepReading && port.readable) {
+    const reader = port.readable.getReader();
+    state.reader = reader;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) receive(decoder.decode(value, { stream: true }));
+      }
+    } catch (error) {
+      if (state.keepReading) setStatus(`Read error: ${error.message}`, true);
+      break;
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  if (state.port === port) {
+    state.port = null;
+    state.reader = null;
+    state.readTask = null;
+    state.keepReading = false;
+    setConnected(false);
+    setStatus("Connection closed.");
+    try {
+      await port.close();
+    } catch (error) {
+      setStatus("Connection closed.");
+    }
+  }
+}
+
+async function connect() {
+  if (!("serial" in navigator)) {
+    setStatus("This browser cannot open serial ports. Open this page in Chrome or Edge on a computer.", true);
+    return;
+  }
+  if (state.port) return;
+  let port;
+  try {
+    port = await navigator.serial.requestPort();
+  } catch (error) {
+    setStatus("No port selected.");
+    return;
+  }
+  const baudRate = Number($("monitor-baud").value);
+  try {
+    await port.open({ baudRate });
+  } catch (error) {
+    setStatus(`Could not open the port: ${error.message}`, true);
+    return;
+  }
+  state.port = port;
+  state.keepReading = true;
+  setConnected(true);
+  setStatus(`Connected at ${baudRate} baud${describeUsb(port.getInfo ? port.getInfo() : null)}`);
+  state.readTask = readLoop(port);
+}
+
+async function disconnect() {
+  const port = state.port;
+  const task = state.readTask;
+  const reader = state.reader;
+  state.port = null;
+  state.reader = null;
+  state.readTask = null;
+  state.keepReading = false;
+  if (reader) {
+    try {
+      await reader.cancel();
+    } catch (error) {
+      setStatus("Disconnected.");
+    }
+  }
+  if (task) {
+    try {
+      await task;
+    } catch (error) {
+      setStatus("Disconnected.");
+    }
+  }
+  if (port) {
+    try {
+      await port.close();
+    } catch (error) {
+      setStatus("Disconnected.");
+    }
+  }
+  setConnected(false);
+  setStatus("Disconnected.");
+}
+
+async function resetBoard() {
+  const port = state.port;
+  if (!port) return;
+  try {
+    await port.setSignals({ dataTerminalReady: false });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await port.setSignals({ dataTerminalReady: true });
+    setStatus("Board reset.");
+  } catch (error) {
+    setStatus(`Reset failed: ${error.message}`, true);
+  }
+}
+
+async function send() {
+  const port = state.port;
+  if (!port || !port.writable) {
+    setStatus("Connect a board first.", true);
+    return;
+  }
+  const endings = { none: "", lf: "\n", cr: "\r", crlf: "\r\n" };
+  const data = new TextEncoder().encode($("monitor-input").value + endings[$("monitor-ending").value]);
+  $("monitor-input").value = "";
+  try {
+    const writer = port.writable.getWriter();
+    try {
+      await writer.write(data);
+    } finally {
+      writer.releaseLock();
+    }
+  } catch (error) {
+    setStatus(`Send failed: ${error.message}`, true);
+  }
+}
+
+fillBoardSelects();
+setupTabs();
+$("project-show").addEventListener("click", showProject);
+$("project-download").addEventListener("click", downloadProject);
+$("project-name").addEventListener("input", showProject);
+$("project-board").addEventListener("change", showProject);
+$("project-fqbn").addEventListener("input", showProject);
+for (const id of ["command-board", "command-fqbn", "command-sketch", "command-port", "command-build", "command-baud"]) {
+  $(id).addEventListener("input", showCommands);
+  $(id).addEventListener("change", showCommands);
+}
+$("monitor-connect").addEventListener("click", connect);
+$("monitor-disconnect").addEventListener("click", disconnect);
+$("monitor-reset").addEventListener("click", resetBoard);
+$("monitor-clear").addEventListener("click", clearLog);
+$("monitor-save").addEventListener("click", saveLog);
+$("monitor-send").addEventListener("click", send);
+$("monitor-input").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") send();
+});
+$("monitor-timestamps").addEventListener("change", () => {
+  partial = "";
+  $("partial").textContent = "";
+});
+$("status-refresh").addEventListener("click", showStatus);
+showProject();
+showCommands();
+setStatus(
+  "serial" in navigator
+    ? "Choose a port with Connect."
+    : "This browser cannot open serial ports. Open this page in Chrome or Edge on a computer.",
+  !("serial" in navigator),
+);
+</script>
+</body>
+</html>
